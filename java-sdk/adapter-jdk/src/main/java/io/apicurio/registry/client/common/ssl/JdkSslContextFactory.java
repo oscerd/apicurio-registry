@@ -13,6 +13,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -46,7 +47,34 @@ public class JdkSslContextFactory {
             "-----BEGIN PRIVATE KEY-----\\s*([A-Za-z0-9+/=\\s]+?)\\s*-----END PRIVATE KEY-----",
             Pattern.DOTALL);
 
-    private static final String[] KEY_ALGORITHMS = {"RSA", "EC", "DSA"};
+    /**
+     * System property holding a comma-separated list of {@link KeyFactory} algorithms used to
+     * reconstruct PKCS#8 client private keys. Made configurable (rather than a hardcoded list)
+     * so that post-quantum key types (e.g. ML-DSA) can be added without recompiling the SDK
+     * once the runtime/JCA provider supports them. Defaults to {@link #DEFAULT_KEY_ALGORITHMS}.
+     */
+    private static final String KEY_ALGORITHMS_PROPERTY = "apicurio.registry.client.tls.keyAlgorithms";
+
+    private static final String DEFAULT_KEY_ALGORITHMS = "RSA,EC,DSA";
+
+    /**
+     * System property (the JDK's own standard name, reused as a passthrough) holding a
+     * comma-separated, prioritized list of TLS key-exchange named groups. When unset, the
+     * {@link #DEFAULT_NAMED_GROUPS} ordering is applied, which lists the hybrid post-quantum
+     * group {@code X25519MLKEM768} (JEP 527) ahead of classical groups. Unsupported groups are
+     * silently ignored during the handshake, so this is inert on JDKs that lack PQC support and
+     * activates automatically once the runtime (JDK 25+) supports it — no code change needed.
+     */
+    private static final String NAMED_GROUPS_PROPERTY = "jdk.tls.namedGroups";
+
+    private static final String DEFAULT_NAMED_GROUPS = "X25519MLKEM768,X25519,secp256r1,secp384r1";
+
+    /**
+     * System property holding a comma-separated, prioritized list of TLS signature schemes
+     * (e.g. to add an ML-DSA scheme). Left unset by default so the JDK's own default schemes
+     * are used; only applied when explicitly configured. Inert on JDKs without PQC support.
+     */
+    private static final String SIGNATURE_SCHEMES_PROPERTY = "apicurio.registry.client.tls.signatureSchemes";
 
     private JdkSslContextFactory() {
         // Prevent instantiation
@@ -100,7 +128,83 @@ public class JdkSslContextFactory {
         } else {
             params.setEndpointIdentificationAlgorithm(null);
         }
+        applyNamedGroups(params);
+        applySignatureSchemes(params);
         return params;
+    }
+
+    /**
+     * Applies the configured (or default PQC-forward) TLS key-exchange named groups to the
+     * given {@link SSLParameters}. This is the crypto-agility hook for hybrid post-quantum
+     * key exchange: the default ordering prefers {@code X25519MLKEM768} so hybrid TLS 1.3 is
+     * negotiated automatically on a PQC-capable runtime, while classical groups keep the
+     * connection interoperable everywhere else. Implemented reflectively because
+     * {@code SSLParameters.setNamedGroups} post-dates the SDK's Java 17 source baseline; on a
+     * JDK that lacks the method the call is a no-op (PQC values are inert until supported).
+     */
+    private static void applyNamedGroups(SSLParameters params) {
+        String configured = System.getProperty(NAMED_GROUPS_PROPERTY);
+        String value = (configured != null && !configured.isBlank()) ? configured : DEFAULT_NAMED_GROUPS;
+        String[] groups = parseList(value);
+        if (groups.length == 0) {
+            return;
+        }
+        invokeStringArraySetter(params, "setNamedGroups", groups,
+                "SSLParameters.setNamedGroups is unavailable on this JDK; "
+                        + "hybrid PQC key exchange is inert and the JDK default groups are used");
+    }
+
+    /**
+     * Applies explicitly configured TLS signature schemes (e.g. a future ML-DSA scheme) to the
+     * given {@link SSLParameters}. Only applied when the
+     * {@value #SIGNATURE_SCHEMES_PROPERTY} property is set, so the JDK's default signature
+     * schemes are left untouched otherwise. Implemented reflectively for the same Java 17
+     * source-baseline reason as {@link #applyNamedGroups(SSLParameters)}.
+     */
+    private static void applySignatureSchemes(SSLParameters params) {
+        String configured = System.getProperty(SIGNATURE_SCHEMES_PROPERTY);
+        if (configured == null || configured.isBlank()) {
+            return;
+        }
+        String[] schemes = parseList(configured);
+        if (schemes.length == 0) {
+            return;
+        }
+        invokeStringArraySetter(params, "setSignatureSchemes", schemes,
+                "SSLParameters.setSignatureSchemes is unavailable on this JDK; "
+                        + "the JDK default signature schemes are used");
+    }
+
+    private static String[] parseList(String value) {
+        List<String> result = new ArrayList<>();
+        for (String token : value.split(",")) {
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty()) {
+                result.add(trimmed);
+            }
+        }
+        return result.toArray(new String[0]);
+    }
+
+    private static void invokeStringArraySetter(SSLParameters params, String methodName,
+                                                String[] values, String unsupportedMessage) {
+        try {
+            Method setter = SSLParameters.class.getMethod(methodName, String[].class);
+            setter.invoke(params, (Object) values);
+        } catch (NoSuchMethodException e) {
+            // Running on a JDK that predates this SSLParameters setter (added after Java 17).
+            // The PQC negotiation hook is intentionally inert here — no behavioral change.
+            log.fine(unsupportedMessage);
+        } catch (Exception e) {
+            log.warning("Failed to apply " + methodName + " on SSLParameters: " + e.getMessage());
+        }
+    }
+
+    private static String[] keyAlgorithms() {
+        String configured = System.getProperty(KEY_ALGORITHMS_PROPERTY);
+        String value = (configured != null && !configured.isBlank()) ? configured : DEFAULT_KEY_ALGORITHMS;
+        String[] algorithms = parseList(value);
+        return algorithms.length > 0 ? algorithms : parseList(DEFAULT_KEY_ALGORITHMS);
     }
 
     private static TrustManager[] createTrustManagers(RegistryClientOptions options) throws Exception {
@@ -242,8 +346,9 @@ public class JdkSslContextFactory {
             byte[] keyBytes = Base64.getDecoder().decode(base64Key);
             PKCS8EncodedKeySpec keySpec = new PKCS8EncodedKeySpec(keyBytes);
 
-            // Try each supported algorithm until one works
-            for (String algorithm : KEY_ALGORITHMS) {
+            // Try each configured algorithm until one works
+            String[] algorithms = keyAlgorithms();
+            for (String algorithm : algorithms) {
                 try {
                     KeyFactory kf = KeyFactory.getInstance(algorithm);
                     return kf.generatePrivate(keySpec);
@@ -252,7 +357,8 @@ public class JdkSslContextFactory {
                 }
             }
             throw new IllegalArgumentException(
-                    "Failed to parse PKCS#8 private key with any supported algorithm (RSA, EC, DSA)");
+                    "Failed to parse PKCS#8 private key with any supported algorithm: "
+                            + String.join(", ", algorithms));
         }
 
         throw new IllegalArgumentException(

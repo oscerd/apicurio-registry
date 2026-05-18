@@ -476,13 +476,22 @@ public class Export implements QuarkusApplication {
     }
 
     /**
-     * Creates an insecure SSL socket factory for testing purposes.
+     * Creates an insecure SSL socket factory that disables certificate validation.
      *
-     * @return SSL socket factory
+     * <p><strong>FOR DEVELOPMENT USE ONLY.</strong> This is reachable only when the caller
+     * explicitly passes the documented {@code --insecure} flag (see {@link #run(String...)}).
+     * It installs a trust-all {@link FakeTrustManager}, which removes protection against
+     * man-in-the-middle attacks and must never be used against a production registry.</p>
+     *
+     * @return SSL socket factory, or {@code null} if it could not be created
      */
     public SSLSocketFactory getInsecureSSLSocketFactory() {
+        log.warn("--insecure was specified: TLS certificate validation is DISABLED for the "
+                + "Confluent Schema Registry connection. Use this in development environments only.");
         try {
-            SSLContext sslContext = SSLContext.getInstance("SSL");
+            // Use the generic "TLS" protocol (negotiates the highest supported version, e.g.
+            // TLS 1.3) rather than the obsolete "SSL" protocol string.
+            SSLContext sslContext = SSLContext.getInstance("TLS");
             sslContext.init(null, new TrustManager[] { new FakeTrustManager() }, new SecureRandom());
             return sslContext.getSocketFactory();
         } catch (Exception ex) {
