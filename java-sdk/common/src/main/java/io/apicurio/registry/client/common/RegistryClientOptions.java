@@ -106,6 +106,7 @@ public class RegistryClientOptions {
     private String pemCertContent; // PEM certificate content as string (alternative to file paths)
     private boolean trustAll = false;
     private boolean verifyHost = true;
+    private String[] tlsNamedGroups; // TLS key-exchange named groups (crypto-agility hook; null = JVM default)
     // Client certificate (mTLS) config
     private KeyStoreType keyStoreType = KeyStoreType.NONE;
     private String keyStorePath;
@@ -217,6 +218,10 @@ public class RegistryClientOptions {
 
     public boolean isVerifyHost() {
         return verifyHost;
+    }
+
+    public String[] getTlsNamedGroups() {
+        return tlsNamedGroups;
     }
 
     public String getProxyHost() {
@@ -572,6 +577,32 @@ public class RegistryClientOptions {
      */
     public RegistryClientOptions verifyHost(boolean verifyHost) {
         this.verifyHost = verifyHost;
+        return this;
+    }
+
+    /**
+     * Configures the ordered list of TLS named groups (key-exchange groups) the client offers
+     * during the TLS handshake. This is a crypto-agility hook for post-quantum key exchange.
+     *
+     * <p>To negotiate hybrid post-quantum key exchange on a runtime that supports it
+     * (JDK 25+, JEP 527), list the hybrid group first, for example:</p>
+     * <pre>
+     * options.tlsNamedGroups("X25519MLKEM768", "x25519", "secp256r1");
+     * </pre>
+     *
+     * <p>By default no named groups are set and the JVM's default key-exchange groups are used,
+     * so existing behavior is unchanged unless this is configured. The setting degrades
+     * gracefully: on JDKs older than 20 (which lack {@code SSLParameters.setNamedGroups}) it is
+     * ignored, and group names the active security provider does not recognise (for example
+     * {@code X25519MLKEM768} before JDK 25) are skipped during negotiation rather than failing
+     * the handshake. Group names follow the Java Security Standard Algorithm Names specification.</p>
+     *
+     * @param namedGroups the ordered, most-preferred-first list of named groups; pass none or
+     *                    {@code null} to reset to the JVM default
+     * @return this builder
+     */
+    public RegistryClientOptions tlsNamedGroups(String... namedGroups) {
+        this.tlsNamedGroups = (namedGroups != null && namedGroups.length > 0) ? namedGroups : null;
         return this;
     }
 

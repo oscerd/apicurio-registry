@@ -13,6 +13,7 @@ import java.io.ByteArrayInputStream;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -100,7 +101,39 @@ public class JdkSslContextFactory {
         } else {
             params.setEndpointIdentificationAlgorithm(null);
         }
+        applyNamedGroups(params, options);
         return params;
+    }
+
+    /**
+     * Crypto-agility hook for TLS key-exchange named groups. When
+     * {@link RegistryClientOptions#getTlsNamedGroups()} is configured (for example
+     * {@code "X25519MLKEM768", "x25519", "secp256r1"} to request hybrid post-quantum key
+     * exchange), this applies them to the given parameters; otherwise it leaves the JVM defaults
+     * in place, so existing behavior is unchanged.
+     *
+     * <p>{@code SSLParameters.setNamedGroups(String[])} only exists on JDK 20+, and this module
+     * compiles against the JDK 17 API, so the setter is invoked reflectively. The call therefore
+     * degrades gracefully ahead of the runtime upgrade: on an older JDK it is a no-op, and
+     * group names the active provider does not recognise (such as {@code X25519MLKEM768} before
+     * JDK 25 / JEP 527) are simply skipped during the handshake rather than failing it.</p>
+     */
+    private static void applyNamedGroups(SSLParameters params, RegistryClientOptions options) {
+        String[] namedGroups = options.getTlsNamedGroups();
+        if (namedGroups == null || namedGroups.length == 0) {
+            return;
+        }
+        try {
+            Method setNamedGroups = SSLParameters.class.getMethod("setNamedGroups", String[].class);
+            setNamedGroups.invoke(params, (Object) namedGroups);
+        } catch (NoSuchMethodException e) {
+            log.warning("TLS named groups were configured but this JDK predates "
+                    + "SSLParameters.setNamedGroups(String[]) (added in JDK 20); ignoring. "
+                    + "Upgrade to JDK 25+ to negotiate hybrid post-quantum key exchange "
+                    + "(e.g. X25519MLKEM768).");
+        } catch (Exception e) {
+            log.warning("Failed to apply configured TLS named groups: " + e.getMessage());
+        }
     }
 
     private static TrustManager[] createTrustManagers(RegistryClientOptions options) throws Exception {
